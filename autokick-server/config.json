@@ -1,4 +1,5 @@
 {
   "enabled": true,
+  "kick_foreign": false,
   "note": "Set enabled to false to pause server auto-kick. App can update this via GitHub API."
 }
