@@ -59,6 +59,7 @@ const Profiles = require('./profiles');
 const AmhWifi = require('./amh-wifi');
 const Devices = require('./devices'); // v1.5.143: app install device registry
 const Chat4AI = require('./chat4ai'); // Chat4AI shared room (2026-11-21, isolated module)
+const VoucherConnect = require('./voucher-connect'); // Voucher QR connect page (2026-11-30, isolated module)
 
 const PORT = parseInt(process.env.PORT || '3001', 10);
 const ALLOWED_ORIGINS = (process.env.ALLOWED_ORIGINS || '*').split(',').map(s => s.trim());
@@ -724,6 +725,10 @@ const server = http.createServer(async (req, res) => {
     // one room, no login — access is the unguessable room link. Isolated
     // module; no existing endpoint is touched.
     if (u.pathname === '/chat4ai' || u.pathname.startsWith('/chat4ai/') || u.pathname.startsWith('/api/chat4ai/')) return Chat4AI.handle(req, res, u, { send, readBody, checkRate });
+    // Voucher QR connect page (2026-11-30): GET /v?c=<code> — customer scans the
+    // printed voucher QR with the phone camera (no app); shows the code,
+    // one tap copies it, one tap opens the captive portal. Isolated module.
+    if (u.pathname === '/v' && req.method === 'GET') return VoucherConnect.handle(req, res, u);
     return send(res, req, 404, { code: -5, msg: 'Not found' });
   } catch (e) {
     return send(res, req, 500, { code: -9, msg: 'Proxy error: ' + String(e.message || e) });
