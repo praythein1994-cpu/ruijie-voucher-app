@@ -239,8 +239,12 @@ def find_auth_record(session, code):
 
 
 def fetch_all_auth_records(session):
-    """Fetch the auth-user list ONCE, return {account_code: rec} (first match wins)."""
+    """Fetch the auth-user list ONCE.
+    Returns ({account_code: first_rec}, {account_code: [all recs]}).
+    The all-recs map exists for DRY-RUN duplicate-session logging
+    (27/12/2026): duplicates are only LOGGED, never kicked here."""
     by_account = {}
+    all_by_account = {}
     page = 1
     fetched = 0
     while page <= 20:
@@ -257,14 +261,45 @@ def fetch_all_auth_records(session):
             if not isinstance(rec, dict):
                 continue
             acct = str(rec.get("account", "")).strip()
-            if acct and rec.get("id", 0) != 0 and acct not in by_account:
-                by_account[acct] = rec
+            if acct and rec.get("id", 0) != 0:
+                if acct not in by_account:
+                    by_account[acct] = rec
+                all_by_account.setdefault(acct, []).append(rec)
         fetched += len(lst)
         total = res.get("total", fetched)
         if fetched >= total:
             break
         page += 1
-    return by_account
+    return by_account, all_by_account
+
+
+# Fields copied into the dry-run duplicate log when present.
+DUP_LOG_FIELDS = ("id", "userMac", "mac", "authType", "onlineTime",
+                  "activeSec", "userIp", "ip", "deviceName",
+                  "linkedDevice", "flowUpDown", "createTime",
+                  "loginTime", "lastActiveTime")
+
+
+def duplicate_candidates(all_by_account):
+    """DRY-RUN ONLY (27/12/2026, Sir order): codes with >1 distinct
+    MAC session. Logged for review against PC logger activity;
+    NOTHING is kicked. Enabling duplicate kicking needs Sir's
+    separate approval after the dry-run log is verified."""
+    out = []
+    for code, recs in sorted(all_by_account.items()):
+        macs = {(r.get("userMac") or r.get("mac") or "").lower()
+                for r in recs}
+        macs.discard("")
+        if len(macs) < 2:
+            continue
+        sessions = [{k: r.get(k) for k in DUP_LOG_FIELDS if r.get(k) not in (None, "")}
+                    for r in recs]
+        out.append({"code": code, "macs": sorted(macs),
+                    "sessions": sessions})
+        log(f"  DUP-DRYRUN {code}: {len(macs)} MACs {sorted(macs)}")
+    if out:
+        log(f"Duplicate-session candidates (dry-run, no kick): {len(out)}")
+    return out
 
 
 def kick(session, rec):
@@ -284,7 +319,7 @@ def kick(session, rec):
 def process_account(acct):
     """Run auto-kick for one account.
     Returns (vouchers, spent, kicked, errors, kicked_codes,
-             foreign_kicked, foreign_kicked_codes)."""
+             foreign_kicked, foreign_kicked_codes, dup_candidates)."""
     global ACCT
     ACCT = acct
     name = acct.get("name", "default")
@@ -296,7 +331,7 @@ def process_account(acct):
         jar = sso_login()
     except Exception as e:
         log(f"FATAL: SSO login failed: {e}")
-        return 0, 0, 0, [f"login: {e}"], [], 0, []
+        return 0, 0, 0, [f"login: {e}"], [], 0, [], []
     session = requests.Session()
     session.cookies.update(jar)
     session.headers["User-Agent"] = (
@@ -304,7 +339,7 @@ def process_account(acct):
 
     if not is_sso_alive(session):
         log("FATAL: SSO login failed - session not alive")
-        return 0, 0, 0, ["SSO session not alive"], [], 0, []
+        return 0, 0, 0, ["SSO session not alive"], [], 0, [], []
     log("SSO session alive")
 
     # 2. vouchers
@@ -312,7 +347,7 @@ def process_account(acct):
         vouchers = fetch_vouchers()
     except Exception as e:
         log(f"FATAL: voucher fetch failed: {e}")
-        return 0, 0, 0, [f"voucher fetch: {e}"], [], 0, []
+        return 0, 0, 0, [f"voucher fetch: {e}"], [], 0, [], []
 
     # Known voucher-code set: the reference for BOTH spent and foreign.
     known = {str(v.get("voucherCode", "")).strip() for v in vouchers}
@@ -335,10 +370,11 @@ def process_account(acct):
             log("Foreign kick disabled via config.json kick_foreign=false")
 
     # 3+4. kick each (auth list fetched ONCE, not per-voucher)
-    need_auth = bool(spent) or foreign_on
-    auth_by_account = fetch_all_auth_records(session) if need_auth else {}
-    if need_auth:
-        log(f"Auth records fetched: {len(auth_by_account)}")
+    # Auth list every run: spent/foreign kicking + dry-run dup log.
+    auth_by_account, all_by_account = fetch_all_auth_records(session)
+    log(f"Auth records fetched: {len(auth_by_account)} codes, "
+        f"{sum(len(v) for v in all_by_account.values())} sessions")
+    dup_candidates = duplicate_candidates(all_by_account)
     kicked = 0
     kicked_codes = []
     for v in spent:
@@ -375,7 +411,7 @@ def process_account(acct):
                 errors.append(f"{code} (foreign): {e}")
     log(f"--- {name}: {kicked}/{len(spent)} kicked, {foreign_kicked} foreign kicked ---")
     return (len(vouchers), len(spent), kicked, errors, kicked_codes,
-            foreign_kicked, foreign_kicked_codes)
+            foreign_kicked, foreign_kicked_codes, dup_candidates)
 
 
 def main():
@@ -391,7 +427,7 @@ def main():
     results = []
     for acct in accounts:
         try:
-            v, s, k, e, codes, fk, fk_codes = process_account(acct)
+            v, s, k, e, codes, fk, fk_codes, dups = process_account(acct)
             results.append({
                 "name": acct.get("name", "default"),
                 "vouchers": v, "spent": s, "kicked": k,
@@ -399,6 +435,7 @@ def main():
                 "errors": e[:5],
                 "kicked_codes": codes,
                 "foreign_kicked_codes": fk_codes,
+                "duplicate_candidates_dryrun": dups,
             })
         except Exception as e:
             log(f"Account {acct.get('name')} failed: {e}")
@@ -409,6 +446,7 @@ def main():
                 "errors": [str(e)[:200]],
                 "kicked_codes": [],
                 "foreign_kicked_codes": [],
+                "duplicate_candidates_dryrun": [],
             })
 
     total_kicked = sum(r["kicked"] for r in results)
