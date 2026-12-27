@@ -101,3 +101,10 @@ node proxy/server.js   # http://localhost:3001
 cd /path/to/repo && python3 -m http.server 8080
 # browser မှာ http://localhost:8080 ဖွင့်၊ Proxy URL = http://localhost:3001
 ```
+
+## 🤖 Server Auto-Kick
+
+`autokick-server/` — GitHub Actions ပေါ်မှာ 15 မိနစ်တစ်ခါ run ပြီး
+voucher ကုန်သွားတဲ့ session တွေကို အလိုအလျောက် disconnect လုပ်တယ်။
+Account ၂ ခု (PrayThein + HtunNaing)၊ duplicate session က log ပဲ
+ထုတ်တယ် (kick မလုပ်သေး)။ အသေးစိတ်: `autokick-server/README.md`
