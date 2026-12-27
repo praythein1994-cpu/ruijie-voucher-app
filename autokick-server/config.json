@@ -1,5 +1,6 @@
 {
   "enabled": true,
   "kick_foreign": false,
-  "note": "Set enabled to false to pause server auto-kick. App can update this via GitHub API."
+  "note": "Set enabled to false to pause server auto-kick. kick_duplicate_idle=false disables old-duplicate-session cleanup only. App can update this via GitHub API.",
+  "kick_duplicate_idle": true
 }

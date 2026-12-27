@@ -33,19 +33,29 @@ no battery drain, no background-service kills.
 8. **Last run** — results are written to `last-run.json` and
    committed; the app reads that file for status.
 
-## Duplicate sessions (dry-run, no kick)
+## Duplicate sessions (idle cleanup enabled 27/12/2026)
 
-Since 27/12/2026 the run also logs `duplicate_candidates_dryrun`:
-codes with sessions on 2+ MACs (rotating one code between devices
-leaves old sessions behind). This is **log only — duplicates are
-never kicked** until candidates are cross-checked against real
-traffic activity.
+The run logs `duplicate_candidates_dryrun` (codes with sessions on
+2+ MACs — rotating one code between devices leaves old sessions
+behind). After dry-run candidates were cross-checked against PC
+logger traffic (old sessions idle, newest active), Sir approved
+enabling cleanup: `kick_duplicate_idle: true` in `config.json`
+(set it false to disable; master `enabled` still controls all).
 
-Safety rules for any future duplicate cleanup:
+Exact rule: an older duplicate is kicked only when provably old —
+session start >=30 minutes before the newest session start, or
+(auth records expose no time fields) the same older session id has
+been observed as a duplicate, with a newer session present, across
+runs spanning >=30 minutes (state in `last-run.json`
+`duplicate_state`). Results log in `duplicate_kicked` /
+`total_duplicate_kicked`. Kick failure is logged only, never blocked.
 
-- Never kick the active session, and never kick a code's only
-  session (a 1Month unlimited card must stay online the whole
-  month; forcing code re-entry is not acceptable).
+Safety rules:
+
+- Never kick the newest/active session, never kick a code's only
+  session, and never kick Unlimited codes (incl. 6388830) — a
+  1Month unlimited card must stay online the whole month; forcing
+  code re-entry is not acceptable.
 - Only an old, idle duplicate may be cleared, and only when a
   newer device is actively using the same code.
 - Seamless Online is set to **Always**, so a cleared old device

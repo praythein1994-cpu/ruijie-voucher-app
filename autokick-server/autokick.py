@@ -18,6 +18,9 @@ Config (autokick-server/config.json):
   enabled      - false pauses all kicking (existing flag)
   kick_foreign - false disables foreign-code kicking only (default true)
 
+  kick_duplicate_idle - true enables clearing OLD duplicate sessions
+                        only (see duplicate cleanup safeguards below)
+
 Flow (per account):
   1. Playwright: CAS login via https://cloud-as.ruijienetworks.com/webproxy/sso/back
      -> captures SSO session cookies
@@ -82,6 +85,12 @@ def read_config():
             return json.load(f) or {}
     except Exception:
         return {}
+
+
+def kick_duplicate_idle_enabled():
+    """Duplicate-idle cleanup flag (Sir approved 27/12/2026).
+    Default False: only runs when config explicitly enables it."""
+    return bool(read_config().get("kick_duplicate_idle", False))
 
 
 def kick_foreign_enabled():
@@ -280,15 +289,32 @@ DUP_LOG_FIELDS = ("id", "userMac", "mac", "authType", "onlineTime",
                   "loginTime", "lastActiveTime")
 
 
+def _mac(rec):
+    return (rec.get("userMac") or rec.get("mac") or "").lower()
+
+
+def _session_start_ms(rec):
+    """Session start epoch-ms from any known field, else None.
+    Auth records currently expose no time fields (verified in the
+    27/12/2026 dry-run log: only id/MAC/IP/authType), so this is
+    usually None and the observed-state rule below applies."""
+    for k in ("onlineTime", "loginTime", "createTime", "startTime"):
+        v = rec.get(k)
+        try:
+            v = float(v)
+        except (TypeError, ValueError):
+            continue
+        if v > 0:
+            return v if v > 1e12 else v * 1000.0
+    return None
+
+
 def duplicate_candidates(all_by_account):
-    """DRY-RUN ONLY (27/12/2026, Sir order): codes with >1 distinct
-    MAC session. Logged for review against PC logger activity;
-    NOTHING is kicked. Enabling duplicate kicking needs Sir's
-    separate approval after the dry-run log is verified."""
+    """Codes with >1 distinct MAC session (rotating one code between
+    devices leaves old sessions behind)."""
     out = []
     for code, recs in sorted(all_by_account.items()):
-        macs = {(r.get("userMac") or r.get("mac") or "").lower()
-                for r in recs}
+        macs = {_mac(r) for r in recs}
         macs.discard("")
         if len(macs) < 2:
             continue
@@ -296,10 +322,98 @@ def duplicate_candidates(all_by_account):
                     for r in recs]
         out.append({"code": code, "macs": sorted(macs),
                     "sessions": sessions})
-        log(f"  DUP-DRYRUN {code}: {len(macs)} MACs {sorted(macs)}")
+        log(f"  DUP {code}: {len(macs)} MACs {sorted(macs)}")
     if out:
-        log(f"Duplicate-session candidates (dry-run, no kick): {len(out)}")
+        log(f"Duplicate-session codes: {len(out)}")
     return out
+
+
+# Duplicate cleanup safeguards (Sir approved 27/12/2026 7:21 PM):
+# - NEVER kick the newest session of a code (highest session id /
+#   latest start) and NEVER kick a code's only session.
+# - NEVER kick Unlimited codes (explicit code + quota==0 and
+#   timePeriod==0 profile), foreign/unknown codes, or non-voucher
+#   auth types.
+# - Kick an older duplicate ONLY when it is provably old: its
+#   session start is >=30 min before the newest session start, OR
+#   (no time fields exposed) the same older session id has been
+#   observed as a duplicate, with a newer session present, across
+#   runs spanning >=30 minutes (state carried in last-run.json).
+# - Kick failure is logged only; blocking is NEVER used.
+DUP_MIN_AGE_SEC = 30 * 60
+UNLIMITED_CODES = {"6388830"}
+
+
+def load_previous_dup_state():
+    """{code: {session_id_str: first_seen_epoch}} from last run."""
+    try:
+        with open("autokick-server/last-run.json") as f:
+            prev = json.load(f)
+        state = {}
+        for acct in prev.get("accounts", []):
+            for code, ids in (acct.get("duplicate_state") or {}).items():
+                state.setdefault(code, {}).update(ids)
+        return state
+    except Exception:
+        return {}
+
+
+def kick_duplicate_idle(session, all_by_account, vouchers_by_code,
+                        spent_codes, prev_state, now_epoch):
+    """Clear old duplicate sessions. Returns (kicked_list, new_state).
+    kicked_list entries: {code, mac, id, ok}."""
+    kicked = []
+    new_state = {}
+    for code, recs in sorted(all_by_account.items()):
+        macs = {_mac(r) for r in recs}
+        macs.discard("")
+        if len(macs) < 2 or len(recs) < 2:
+            continue  # sole session: never touch
+        if code in UNLIMITED_CODES or code in spent_codes:
+            continue
+        v = vouchers_by_code.get(code)
+        if v is None:
+            continue  # unknown/foreign code: never duplicate-kick
+        if float(v.get("quota") or 0) == 0 and float(v.get("timePeriod") or 0) == 0:
+            continue  # Unlimited profile
+        recs = [r for r in recs
+                if str(r.get("authType") or r.get("auth_type") or "") == "15"]
+        if len(recs) < 2:
+            continue
+        # Newest = latest start time, else highest session id.
+        def sort_key(r):
+            return (_session_start_ms(r) or 0, int(r.get("id") or 0))
+        ordered = sorted(recs, key=sort_key)
+        newest = ordered[-1]
+        newest_start = _session_start_ms(newest)
+        for rec in ordered[:-1]:  # older duplicates only
+            sid = str(rec.get("id") or "")
+            if not sid or sid == "0":
+                continue
+            first_seen = (prev_state.get(code) or {}).get(sid, now_epoch)
+            new_state.setdefault(code, {})[sid] = first_seen
+            start = _session_start_ms(rec)
+            provably_old = (
+                (start is not None and newest_start is not None
+                 and newest_start - start >= DUP_MIN_AGE_SEC * 1000)
+                or (now_epoch - float(first_seen) >= DUP_MIN_AGE_SEC))
+            if not provably_old:
+                log(f"  DUP-KEEP {code} mac={_mac(rec)} id={sid}: "
+                    f"not yet provably old (30 min rule)")
+                continue
+            try:
+                ok = kick(session, rec)
+            except Exception as e:
+                ok = False
+                log(f"  DUP-KICK-FAIL {code} mac={_mac(rec)}: {e} (log only, no block)")
+            kicked.append({"code": code, "mac": _mac(rec),
+                           "id": rec.get("id"), "ok": bool(ok)})
+            log(f"  DUP-KICK {code} mac={_mac(rec)} id={sid}: "
+                f"{'KICKED' if ok else 'kick failed, logged only'}")
+            if ok:
+                new_state[code].pop(sid, None)
+    new_state = {c: ids for c, ids in new_state.items() if ids}
+    return kicked, new_state
 
 
 def kick(session, rec):
@@ -319,7 +433,8 @@ def kick(session, rec):
 def process_account(acct):
     """Run auto-kick for one account.
     Returns (vouchers, spent, kicked, errors, kicked_codes,
-             foreign_kicked, foreign_kicked_codes, dup_candidates)."""
+             foreign_kicked, foreign_kicked_codes, dup_candidates,
+             dup_kicked, dup_state)."""
     global ACCT
     ACCT = acct
     name = acct.get("name", "default")
@@ -331,7 +446,7 @@ def process_account(acct):
         jar = sso_login()
     except Exception as e:
         log(f"FATAL: SSO login failed: {e}")
-        return 0, 0, 0, [f"login: {e}"], [], 0, [], []
+        return 0, 0, 0, [f"login: {e}"], [], 0, [], [], [], {}
     session = requests.Session()
     session.cookies.update(jar)
     session.headers["User-Agent"] = (
@@ -339,7 +454,7 @@ def process_account(acct):
 
     if not is_sso_alive(session):
         log("FATAL: SSO login failed - session not alive")
-        return 0, 0, 0, ["SSO session not alive"], [], 0, [], []
+        return 0, 0, 0, ["SSO session not alive"], [], 0, [], [], [], {}
     log("SSO session alive")
 
     # 2. vouchers
@@ -347,7 +462,7 @@ def process_account(acct):
         vouchers = fetch_vouchers()
     except Exception as e:
         log(f"FATAL: voucher fetch failed: {e}")
-        return 0, 0, 0, [f"voucher fetch: {e}"], [], 0, [], []
+        return 0, 0, 0, [f"voucher fetch: {e}"], [], 0, [], [], [], {}
 
     # Known voucher-code set: the reference for BOTH spent and foreign.
     known = {str(v.get("voucherCode", "")).strip() for v in vouchers}
@@ -409,9 +524,28 @@ def process_account(acct):
                     log(f"  {code}: FOREIGN KICKED")
             except Exception as e:
                 errors.append(f"{code} (foreign): {e}")
-    log(f"--- {name}: {kicked}/{len(spent)} kicked, {foreign_kicked} foreign kicked ---")
+    # 6. Duplicate idle cleanup (Sir approved 27/12/2026): old
+    # duplicate sessions only; newest/sole/Unlimited never kicked.
+    dup_kicked, dup_state = [], {}
+    if kick_duplicate_idle_enabled() and known:
+        vouchers_by_code = {str(v.get("voucherCode", "")).strip(): v
+                            for v in vouchers}
+        spent_codes = {v["voucherCode"].strip() for v in spent}
+        try:
+            dup_kicked, dup_state = kick_duplicate_idle(
+                session, all_by_account, vouchers_by_code, spent_codes,
+                load_previous_dup_state(), time.time())
+        except Exception as e:
+            errors.append(f"duplicate cleanup: {e}")
+            log(f"Duplicate cleanup failed (log only): {e}")
+    else:
+        log("Duplicate idle cleanup disabled via config "
+            "kick_duplicate_idle=false")
+    log(f"--- {name}: {kicked}/{len(spent)} kicked, {foreign_kicked} foreign kicked, "
+        f"{sum(1 for d in dup_kicked if d['ok'])} duplicate idle kicked ---")
     return (len(vouchers), len(spent), kicked, errors, kicked_codes,
-            foreign_kicked, foreign_kicked_codes, dup_candidates)
+            foreign_kicked, foreign_kicked_codes, dup_candidates,
+            dup_kicked, dup_state)
 
 
 def main():
@@ -427,7 +561,7 @@ def main():
     results = []
     for acct in accounts:
         try:
-            v, s, k, e, codes, fk, fk_codes, dups = process_account(acct)
+            v, s, k, e, codes, fk, fk_codes, dups, dup_kicked, dup_state = process_account(acct)
             results.append({
                 "name": acct.get("name", "default"),
                 "vouchers": v, "spent": s, "kicked": k,
@@ -436,6 +570,8 @@ def main():
                 "kicked_codes": codes,
                 "foreign_kicked_codes": fk_codes,
                 "duplicate_candidates_dryrun": dups,
+                "duplicate_kicked": dup_kicked,
+                "duplicate_state": dup_state,
             })
         except Exception as e:
             log(f"Account {acct.get('name')} failed: {e}")
@@ -447,6 +583,8 @@ def main():
                 "kicked_codes": [],
                 "foreign_kicked_codes": [],
                 "duplicate_candidates_dryrun": [],
+                "duplicate_kicked": [],
+                "duplicate_state": {},
             })
 
     total_kicked = sum(r["kicked"] for r in results)
@@ -462,6 +600,8 @@ def main():
         "total_kicked": total_kicked,
         "total_spent": total_spent,
         "total_foreign_kicked": total_foreign_kicked,
+        "total_duplicate_kicked": sum(
+            1 for r in results for d in r.get("duplicate_kicked", []) if d.get("ok")),
     }
     with open("autokick-server/last-run.json", "w") as f:
         json.dump(summary, f)
