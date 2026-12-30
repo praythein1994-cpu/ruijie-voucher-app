@@ -197,8 +197,11 @@ async function setSsidPassword(newPassword) {
   try {
     return await openApi('/service/api/open/v1/wifi', reqBody, true, 'POST');
   } catch (e) {
-    const dbg = ` [dbg: liveFetch=${liveOk ? 'ok' : 'fallback(' + liveErr + ')'}, ssidId=${liveId}]`;
-    throw new Error(String(e.message || e).slice(0, 400) + dbg);
+    // Debug detail goes to the server log only — never to the customer page.
+    console.error('[amh-wifi] set-password failed liveFetch=' +
+      (liveOk ? 'ok' : 'fallback(' + liveErr + ')') + ' ssidId=' + liveId +
+      ' error=' + String(e.message || e).slice(0, 400));
+    throw e;
   }
 }
 
@@ -280,14 +283,16 @@ function pageHtml(ssidLabel, isTest) {
       cur: 'လက်ရှိ WiFi နာမည်', npw: 'စကားဝှက် အသစ်', cpw: 'စကားဝှက် အသစ် (အတည်ပြု)',
       btn: 'ချိန်းမယ်', hint: 'အနည်းဆုံး ၈ လုံး။ ခွင့်ပြုသော စာလုံးများ: A-Z a-z 0-9 @<=>[]!#$*().',
       ok: 'စကားဝှက် ချိန်းပြီးပါပြီ ✅', mismatch: 'စကားဝှက် နှစ်ခု မတူပါ', bad: 'စကားဝှက် ပုံစံ မမှန်ပါ',
-      err: 'ချိန်းမရပါ။ ထပ်ကြိုးစားကြည့်ပါ', wait: 'ချိန်းနေသည်…', show: 'ပြ', hide: 'ဖျောက်',
+      err: 'ချိန်းမရပါ။ ထပ်ကြိုးစားကြည့်ပါ', busy: 'အခုလောလောဆယ် မရသေးပါ။ ခဏနေမှ ပြန်ကြိုးစားကြည့်ပါ',
+      wait: 'ချိန်းနေသည်…', show: 'ပြ', hide: 'ဖျောက်',
     },
     en: {
       title: 'Change WiFi Password', sub: 'Change your WiFi password right here',
       cur: 'Current WiFi name', npw: 'New password', cpw: 'New password (confirm)',
       btn: 'Change', hint: 'Minimum 8 characters. Allowed: A-Z a-z 0-9 @<=>[]!#$*().',
       ok: 'Password changed ✅', mismatch: 'Passwords do not match', bad: 'Invalid password format',
-      err: 'Change failed. Please try again', wait: 'Changing…', show: 'Show', hide: 'Hide',
+      err: 'Change failed. Please try again', busy: 'Busy right now. Please wait a bit and try again',
+      wait: 'Changing…', show: 'Show', hide: 'Hide',
     },
   };
   return `<!DOCTYPE html><html lang="my"><head><meta charset="utf-8">
@@ -367,7 +372,7 @@ btn.onclick=async()=>{
     const r=await fetch(location.pathname+'/set-password',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({newPassword:a})});
     const d=await r.json();
     if(d.ok){msg.classList.add('ok');msg.textContent=t.ok;document.getElementById('npw').value='';}
-    else{msg.classList.add('err');msg.textContent=t.err+(d.msg?' ('+d.msg+')':'');}
+    else{msg.classList.add('err');msg.textContent=d.error==='busy'?t.busy:(d.error==='invalid'?t.bad:t.err);}
   }catch(e){msg.classList.add('err');msg.textContent=t.err;}
   btn.disabled=false;
 };
@@ -385,6 +390,18 @@ function checkRate(ip, isWrite) {
   if (e.count > 60) return false;                    // 60 req/min per IP
   if (isWrite) { e.changes++; if (e.changes > 5) return false; } // 5 password changes/hour per IP
   return true;
+}
+
+/* Customer-facing errors: detail stays in the server log, the page only
+ * ever receives a plain kind ('busy' | 'invalid' | 'failed'). */
+function customerErrorKind(e) {
+  const detail = String((e && e.message) || e || '');
+  return /too many requests|"code"\s*:\s*44|code=44|rate limit/i.test(detail) ? 'busy' : 'failed';
+}
+function sendCustomerError(res, scope, e) {
+  console.error('[amh-wifi] ' + scope + ' error=' + String((e && e.message) || e).slice(0, 600));
+  res.writeHead(502, { 'Content-Type': 'application/json' });
+  return res.end(JSON.stringify({ ok: false, error: customerErrorKind(e) }));
 }
 
 /* ── router (called from server.js) ────────────────────────────────── */
@@ -409,15 +426,14 @@ async function handle(req, res, u) {
   }
   // GET /amh-wifi/<token>/info -> SSID name (pinned; no portal login needed)
   if (req.method === 'GET' && segs.length === 3 && segs[2] === 'info') {
-    if (!checkRate(ip, false)) { res.writeHead(429, { 'Content-Type': 'application/json' }); return res.end(JSON.stringify({ ok: false, msg: 'rate limited' })); }
+    if (!checkRate(ip, false)) { res.writeHead(429, { 'Content-Type': 'application/json' }); return res.end(JSON.stringify({ ok: false, error: 'busy' })); }
     // verify API credentials work (cheap auth check), but don't touch the SSID
     try {
       await getToken();
       res.writeHead(200, { 'Content-Type': 'application/json' });
       return res.end(JSON.stringify({ ok: true, ssidName: SSID_NAME || null }));
     } catch (e) {
-      res.writeHead(502, { 'Content-Type': 'application/json' });
-      return res.end(JSON.stringify({ ok: false, msg: String(e.message || e).slice(0, 200) }));
+      return sendCustomerError(res, 'info', e);
     }
   }
   // GET /amh-wifi/<token>/test -> test SSID password page
@@ -427,7 +443,7 @@ async function handle(req, res, u) {
   }
   // POST /amh-wifi/<token>/test/set-password { newPassword }
   if (req.method === 'POST' && segs.length === 4 && segs[2] === 'test' && segs[3] === 'set-password') {
-    if (!checkRate(ip, true)) { res.writeHead(429, { 'Content-Type': 'application/json' }); return res.end(JSON.stringify({ ok: false, msg: 'rate limited' })); }
+    if (!checkRate(ip, true)) { res.writeHead(429, { 'Content-Type': 'application/json' }); return res.end(JSON.stringify({ ok: false, error: 'busy' })); }
     let body = '';
     req.on('data', ch => { body += ch; if (body.length > 4096) req.destroy(); });
     req.on('end', async () => {
@@ -436,21 +452,20 @@ async function handle(req, res, u) {
         const pw = String(d.newPassword || '');
         if (!PW_RE.test(pw) || pw.length < PW_MIN || pw.length > PW_MAX) {
           res.writeHead(400, { 'Content-Type': 'application/json' });
-          return res.end(JSON.stringify({ ok: false, msg: 'invalid password format' }));
+          return res.end(JSON.stringify({ ok: false, error: 'invalid' }));
         }
         await setTestSsidPassword(pw);
         res.writeHead(200, { 'Content-Type': 'application/json' });
         return res.end(JSON.stringify({ ok: true }));
       } catch (e) {
-        res.writeHead(502, { 'Content-Type': 'application/json' });
-        return res.end(JSON.stringify({ ok: false, msg: String(e.message || e).slice(0, 600) }));
+        return sendCustomerError(res, 'test/set-password', e);
       }
     });
     return;
   }
   // POST /amh-wifi/<token>/set-password { newPassword }
   if (req.method === 'POST' && segs.length === 3 && segs[2] === 'set-password') {
-    if (!checkRate(ip, true)) { res.writeHead(429, { 'Content-Type': 'application/json' }); return res.end(JSON.stringify({ ok: false, msg: 'rate limited' })); }
+    if (!checkRate(ip, true)) { res.writeHead(429, { 'Content-Type': 'application/json' }); return res.end(JSON.stringify({ ok: false, error: 'busy' })); }
     let body = '';
     req.on('data', c => { body += c; if (body.length > 4096) req.destroy(); });
     req.on('end', async () => {
@@ -459,14 +474,13 @@ async function handle(req, res, u) {
         const pw = String(d.newPassword || '');
         if (!PW_RE.test(pw) || pw.length < PW_MIN || pw.length > PW_MAX) {
           res.writeHead(400, { 'Content-Type': 'application/json' });
-          return res.end(JSON.stringify({ ok: false, msg: 'invalid password format' }));
+          return res.end(JSON.stringify({ ok: false, error: 'invalid' }));
         }
         await setSsidPassword(pw);
         res.writeHead(200, { 'Content-Type': 'application/json' });
         return res.end(JSON.stringify({ ok: true }));
       } catch (e) {
-        res.writeHead(502, { 'Content-Type': 'application/json' });
-        return res.end(JSON.stringify({ ok: false, msg: String(e.message || e).slice(0, 600) }));
+        return sendCustomerError(res, 'set-password', e);
       }
     });
     return;
@@ -484,6 +498,10 @@ if (require.main === module) {
     ['has MY/EN toggle', html.includes('amh-lang')],
     ['has password form', html.includes('set-password')],
     ['no portal refs', !/\bportal\b|\bcas\b|\bsso\b/i.test(html)],
+    ['page never shows raw server msg', !html.includes('d.msg')],
+    ['page has busy message', html.includes('Busy right now') && html.includes('ခဏနေမှ')],
+    ['code 44 maps to busy', customerErrorKind(new Error('Ruijie API error 200: {"code":44,"msg":"Too many requests."}')) === 'busy'],
+    ['other errors map to failed', customerErrorKind(new Error('upstream timeout')) === 'failed'],
   ];
   let fail = 0;
   for (const [n, ok] of checks) { console.log((ok ? 'PASS' : 'FAIL') + ' ' + n); if (!ok) fail++; }
